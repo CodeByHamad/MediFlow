@@ -6,7 +6,7 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $destination = Join-Path $projectRoot 'artifacts/MediFlow-source.zip'
 $rootFiles = @('pubspec.yaml','pubspec.lock','README.md','.gitignore','.metadata','.firebaserc',
-    'analysis_options.yaml','firebase.json','firebase.spark.json','firebase.auth-test.json',
+    'analysis_options.yaml','firebase.json','firebase.spark.json','firebase.auth-test.json','firebase.hosting.json','firebase.example.json',
     'firestore.rules','firestore.spark.rules','firestore.indexes.json','storage.rules')
 $files = @(Get-ChildItem -LiteralPath $projectRoot -File -Force | Where-Object { $rootFiles -contains $_.Name })
 foreach ($folder in @('lib','assets','test','tools','docs','android','ios','web','functions','.vscode')) {
