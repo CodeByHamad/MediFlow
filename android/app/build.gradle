@@ -1,0 +1,52 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'dev.flutter.flutter-gradle-plugin'
+}
+
+// Functions otherwise asks the legacy Instance ID SDK for an FCM token before
+// every call. Emulators cannot issue that token. Skip that optional token only
+// for APP_ENV=emulator; configured Firebase builds retain registration tokens.
+def appDartDefines = [:]
+if (project.hasProperty('dart-defines')) {
+    project.property('dart-defines').split(',').each { encoded ->
+        def entry = new String(java.util.Base64.decoder.decode(encoded), 'UTF-8').split('=', 2)
+        if (entry.length == 2) appDartDefines[entry[0]] = entry[1]
+    }
+}
+
+android {
+    namespace = 'com.mediflow.mediflow'
+    compileSdk = flutter.compileSdkVersion
+    ndkVersion = flutter.ndkVersion
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    defaultConfig {
+        applicationId = 'com.mediflow.mediflow'
+        minSdk = flutter.minSdkVersion
+        targetSdk = flutter.targetSdkVersion
+        versionCode = flutter.versionCode
+        versionName = flutter.versionName
+        manifestPlaceholders.mediflowEmulatorFidMode = (appDartDefines['APP_ENV'] == 'emulator').toString()
+    }
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            // Development only. Configure a private release signing key before distribution.
+            signingConfig = signingConfigs.debug
+        }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+    }
+}
+
+flutter { source = '../..' }

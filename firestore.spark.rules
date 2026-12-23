@@ -1,0 +1,356 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function patient() { return signedIn() && request.auth.token.get('role', 'patient') == 'patient'; }
+    function activePatient() {
+      return patient()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'patient'
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.active == true;
+    }
+    function validId(id) { return id is string && id.matches('^[a-zA-Z0-9_-]{1,128}$'); }
+    function validName(name) { return name is string && name.size() >= 2 && name.size() <= 60; }
+    function account() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function adminFor(hospitalId) {
+      return signedIn() && account().role == 'admin' && account().active == true && account().hospitalId == hospitalId
+        && (get(/databases/$(database)/documents/hospitals/$(hospitalId)).data.get('ownerUid','') == request.auth.uid
+          || (request.auth.token.get('role','') == 'admin' && request.auth.token.get('hospitalId','') == hospitalId));
+    }
+    function doctorFor(hospitalId, doctorId) {
+      return signedIn() && account().role == 'doctor' && account().active == true
+        && account().hospitalId == hospitalId && account().doctorId == doctorId
+        && get(/databases/$(database)/documents/doctors/$(doctorId)).data.uid == request.auth.uid
+        && get(/databases/$(database)/documents/doctors/$(doctorId)).data.active == true;
+    }
+    function staffFor(a) { return adminFor(a.hospitalId) || doctorFor(a.hospitalId,a.doctorId); }
+    function hospitalStaff(hospitalId) { return adminFor(hospitalId) || (signedIn() && account().role == 'doctor' && doctorFor(hospitalId,account().doctorId)); }
+    function activeAccount() { return signedIn() && account().active == true; }
+    function cleanText(s, min, max) { return s is string && s.size() >= min && s.size() <= max; }
+    function ownedHospitalRegistration(d, uid) {
+      return d.role == 'admin' && d.active == true && d.hospitalId == uid
+        && d.keys().hasOnly(['name','email','role','active','hospitalId','phone','notifications','darkMode','createdAt','updatedAt'])
+        && !exists(/databases/$(database)/documents/hospitals/$(uid))
+        && getAfter(/databases/$(database)/documents/hospitals/$(uid)).data.ownerUid == uid;
+    }
+    function doctorRegistration(d, uid) {
+      return d.role == 'doctor' && d.active == false && d.doctorId == uid && validId(d.hospitalId)
+        && d.keys().hasOnly(['name','email','role','active','hospitalId','doctorId','phone','notifications','darkMode','createdAt','updatedAt'])
+        && get(/databases/$(database)/documents/hospitals/$(d.hospitalId)).data.isPublished == true
+        && get(/databases/$(database)/documents/hospitals/$(d.hospitalId)).data.active == true
+        && get(/databases/$(database)/documents/hospitals/$(d.hospitalId)).data.ownerUid is string
+        && getAfter(/databases/$(database)/documents/doctor_requests/$(uid)).data.hospitalId == d.hospitalId
+        && getAfter(/databases/$(database)/documents/doctor_requests/$(uid)).data.status == 'pending';
+    }
+    function validDoctor(d) {
+      return cleanText(d.name,2,80) && d.fee is int && d.fee >= 0 && d.fee <= 100000
+        && d.experience is int && d.experience >= 0 && d.experience <= 70
+        && cleanText(d.bio,10,1000) && cleanText(d.qualifications,0,200)
+        && d.currency is string && d.currency.matches('^[A-Z]{3}$')
+        && d.active is bool && d.isPublished == true && d.consultationMinutes in [15,20,30,45,60]
+        && get(/databases/$(database)/documents/departments/$(d.departmentId)).data.hospitalId == d.hospitalId
+        && get(/databases/$(database)/documents/departments/$(d.departmentId)).data.active == true
+        && d.specialty == get(/databases/$(database)/documents/departments/$(d.departmentId)).data.name;
+    }
+    function slot(id) { return get(/databases/$(database)/documents/time_slots/$(id)).data; }
+    function slotAfter(id) { return getAfter(/databases/$(database)/documents/time_slots/$(id)).data; }
+    function visit(id) { return get(/databases/$(database)/documents/appointments/$(id)).data; }
+    function visitAfter(id) { return getAfter(/databases/$(database)/documents/appointments/$(id)).data; }
+    function matchesCatalog(a) {
+      let s = slot(a.slotId);
+      let d = get(/databases/$(database)/documents/doctors/$(a.doctorId)).data;
+      let h = get(/databases/$(database)/documents/hospitals/$(a.hospitalId)).data;
+      return validId(a.slotId) && d.active == true && d.isPublished == true
+        && h.active == true && h.isPublished == true
+        && s.blocked == false && s.startsAt > request.time && s.endsAt > s.startsAt
+        && a.doctorId == s.doctorId && a.hospitalId == s.hospitalId
+        && a.departmentId == s.departmentId && d.hospitalId == s.hospitalId
+        && d.departmentId == s.departmentId && a.doctorName == d.name
+        && a.consultationFee == d.fee && a.currency == d.get('currency', 'PKR')
+        && a.appointmentDate == s.date && a.sessionId == s.sessionId
+        && a.startsAt == s.startsAt && a.endsAt == s.endsAt;
+    }
+    function validNewVisit(a, id) {
+      return a.keys().hasAll(['patientId','patientName','doctorId','doctorName','hospitalId','departmentId','slotId','sessionId','appointmentDate','startsAt','endsAt','consultationFee','currency','reason','status','createdAt','updatedAt'])
+        && a.keys().hasOnly(['patientId','patientName','doctorId','doctorName','hospitalId','departmentId','slotId','sessionId','appointmentDate','startsAt','endsAt','consultationFee','currency','reason','status','createdAt','updatedAt'])
+        && a.patientId == request.auth.uid
+        && a.patientName == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.name
+        && a.reason is string && a.reason.size() >= 5 && a.reason.size() <= 300
+        && a.status == 'confirmed' && a.createdAt == request.time && a.updatedAt == request.time
+        && matchesCatalog(a) && slot(a.slotId).bookedBy == null
+        && slotAfter(a.slotId).bookedBy == id;
+    }
+    function validCancellation(a, previous, id) {
+      return a.diff(previous).affectedKeys().hasOnly(['status','updatedAt','cancelledAt'])
+        && a.status == 'cancelled' && a.cancelledAt == request.time
+        && slot(previous.slotId).bookedBy == id && slotAfter(previous.slotId).bookedBy == null;
+    }
+    function validReschedule(a, previous, id) {
+      return a.diff(previous).affectedKeys().hasOnly(['doctorName','slotId','sessionId','appointmentDate','startsAt','endsAt','consultationFee','currency','updatedAt','rescheduledAt'])
+        && a.status == 'confirmed' && a.slotId != previous.slotId && a.rescheduledAt == request.time
+        && matchesCatalog(a) && slot(a.slotId).bookedBy == null && slotAfter(a.slotId).bookedBy == id
+        && slot(previous.slotId).bookedBy == id && slotAfter(previous.slotId).bookedBy == null;
+    }
+    function validSlot(d) {
+      return d.keys().hasOnly(['doctorId','hospitalId','departmentId','date','sessionId','minute','startsAt','endsAt','bookedBy','blocked','updatedAt'])
+        && get(/databases/$(database)/documents/doctors/$(d.doctorId)).data.hospitalId == d.hospitalId
+        && get(/databases/$(database)/documents/doctors/$(d.doctorId)).data.departmentId == d.departmentId
+        && d.bookedBy == null && d.blocked is bool && d.date is string && d.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && d.sessionId == d.doctorId + '_' + d.date && d.minute is int && d.minute >= 0 && d.minute < 1440
+        && d.startsAt is timestamp && d.endsAt is timestamp && d.endsAt > d.startsAt
+        && d.endsAt <= d.startsAt + duration.value(60,'m') && d.startsAt > request.time
+        && d.startsAt < request.time + duration.value(16,'d') && d.updatedAt == request.time;
+    }
+    function queueStatus(a) { return a == 'checked_in' ? 'called' : a; }
+    function validClinicalUpdate(a, old, id) {
+      return a.diff(old).affectedKeys().hasOnly(['status','queueToken','checkedInAt','startedAt','completedAt','updatedAt'])
+        && a.updatedAt == request.time
+        && getAfter(/databases/$(database)/documents/queue_entries/$(id)).data.status == queueStatus(a.status)
+        && getAfter(/databases/$(database)/documents/queue_entries/$(id)).data.token == a.queueToken
+        && (
+          (old.status == 'confirmed' && a.status == 'waiting' && a.checkedInAt == request.time
+            && request.time >= old.startsAt - duration.value(60,'m') && request.time <= old.endsAt + duration.value(30,'m'))
+          || (old.status == 'waiting' && a.status == 'checked_in')
+          || (old.status == 'checked_in' && a.status == 'in_consultation' && a.startedAt == request.time)
+          || (old.status == 'in_consultation' && a.status == 'completed' && a.completedAt == request.time)
+          || (old.status == 'checked_in' && a.status in ['waiting','no_show'])
+        );
+    }
+    function validWalkIn(a,id) {
+      let previous = visit(a.sourceAppointmentId);
+      return a.keys().hasOnly(['patientId','patientName','doctorId','doctorName','hospitalId','departmentId','slotId','sessionId','appointmentDate','startsAt','endsAt','consultationFee','currency','reason','status','sourceAppointmentId','createdAt','updatedAt'])
+        && adminFor(a.hospitalId) && previous.hospitalId == a.hospitalId && previous.patientId == a.patientId && previous.patientName == a.patientName
+        && get(/databases/$(database)/documents/users/$(a.patientId)).data.role == 'patient'
+        && get(/databases/$(database)/documents/users/$(a.patientId)).data.active == true
+        && a.reason is string && a.reason.size() >= 5 && a.reason.size() <= 300
+        && a.status == 'confirmed' && a.createdAt == request.time && a.updatedAt == request.time
+        && matchesCatalog(a) && slot(a.slotId).bookedBy == null && slotAfter(a.slotId).bookedBy == id;
+    }
+    match /users/{uid} {
+      allow get: if signedIn() && uid == request.auth.uid;
+      allow create: if signedIn() && uid == request.auth.uid
+        && request.resource.data.keys().hasAll(['name','email','role','active','phone','notifications','darkMode','createdAt','updatedAt'])
+        && validName(request.resource.data.name)
+        && request.resource.data.email == request.auth.token.email
+        && ((request.resource.data.role == 'patient' && request.resource.data.active == true
+            && request.resource.data.keys().hasOnly(['name','email','role','active','phone','notifications','darkMode','createdAt','updatedAt']))
+          || ownedHospitalRegistration(request.resource.data,uid) || doctorRegistration(request.resource.data,uid))
+        && request.resource.data.phone == '' && request.resource.data.notifications == true
+        && request.resource.data.darkMode == false && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if activeAccount() && uid == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','phone','darkMode','notifications','photoUrl','dateOfBirth','gender','emergencyContact','updatedAt'])
+        && validName(request.resource.data.name)
+        && request.resource.data.get('phone','') is string && request.resource.data.get('phone','').size() <= 24
+        && request.resource.data.darkMode is bool && request.resource.data.notifications is bool
+        && request.resource.data.get('photoUrl','') == resource.data.get('photoUrl','')
+        && request.resource.data.get('dateOfBirth','') is string && request.resource.data.get('dateOfBirth','').size() <= 10
+        && request.resource.data.get('gender','') in ['','Prefer not to say','Female','Male','Other']
+        && request.resource.data.get('emergencyContact','') is string && request.resource.data.get('emergencyContact','').size() <= 100
+        && request.resource.data.updatedAt == request.time;
+      allow update: if resource.data.role == 'doctor'
+        && adminFor(resource.data.hospitalId) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['active','updatedAt'])
+        && request.resource.data.active is bool && request.resource.data.updatedAt == request.time
+        && getAfter(/databases/$(database)/documents/doctor_requests/$(uid)).data.status == 'approved'
+        && getAfter(/databases/$(database)/documents/doctors/$(uid)).data.uid == uid
+        && getAfter(/databases/$(database)/documents/doctors/$(uid)).data.active == request.resource.data.active;
+    }
+    match /hospitals/{id} {
+      allow read: if resource.data.isPublished == true || adminFor(id);
+      allow create: if signedIn() && id == request.auth.uid && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['name','area','description','ownerUid','active','isPublished','specialties','facilities','phone','hours','createdAt','updatedAt'])
+        && cleanText(request.resource.data.name,3,100) && cleanText(request.resource.data.area,3,160)
+        && cleanText(request.resource.data.description,10,2000) && request.resource.data.phone == ''
+        && request.resource.data.specialties == [] && request.resource.data.facilities == []
+        && cleanText(request.resource.data.hours,3,150) && request.resource.data.active == true && request.resource.data.isPublished == true
+        && request.resource.data.createdAt == request.time && request.resource.data.updatedAt == request.time
+        && getAfter(/databases/$(database)/documents/users/$(id)).data.role == 'admin'
+        && getAfter(/databases/$(database)/documents/users/$(id)).data.hospitalId == id;
+      allow update: if adminFor(id) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','area','description','phone','hours','updatedAt'])
+        && cleanText(request.resource.data.name,3,100) && cleanText(request.resource.data.area,3,160)
+        && cleanText(request.resource.data.description,10,2000) && cleanText(request.resource.data.phone,0,30)
+        && cleanText(request.resource.data.hours,3,150) && request.resource.data.updatedAt == request.time;
+    }
+    match /doctors/{id} {
+      allow read: if resource.data.isPublished == true || hospitalStaff(resource.data.hospitalId);
+      allow create: if adminFor(request.resource.data.hospitalId) && validDoctor(request.resource.data)
+        && request.resource.data.keys().hasOnly(['uid','name','hospitalId','departmentId','specialty','fee','currency','experience','bio','qualifications','active','isPublished','consultationMinutes','updatedAt'])
+        && request.resource.data.updatedAt == request.time
+        && (request.resource.data.uid == '' || (request.resource.data.uid == id
+          && get(/databases/$(database)/documents/doctor_requests/$(id)).data.hospitalId == request.resource.data.hospitalId
+          && getAfter(/databases/$(database)/documents/doctor_requests/$(id)).data.status == 'approved'));
+      allow update: if adminFor(resource.data.hospitalId) && validDoctor(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','departmentId','specialty','fee','currency','experience','bio','qualifications','active','isPublished','consultationMinutes','updatedAt'])
+        && request.resource.data.updatedAt == request.time;
+    }
+    match /departments/{id} {
+      allow read: if resource.data.isPublished == true || hospitalStaff(resource.data.hospitalId);
+      allow create: if adminFor(request.resource.data.hospitalId)
+        && request.resource.data.keys().hasOnly(['hospitalId','name','active','isPublished','updatedAt'])
+        && cleanText(request.resource.data.name,2,60) && request.resource.data.active is bool && request.resource.data.isPublished == true
+        && request.resource.data.updatedAt == request.time;
+      allow update: if adminFor(resource.data.hospitalId) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','active','updatedAt'])
+        && cleanText(request.resource.data.name,2,60) && request.resource.data.active is bool && request.resource.data.updatedAt == request.time;
+    }
+    match /doctor_requests/{id} {
+      allow get: if signedIn() && (id == request.auth.uid || adminFor(resource.data.hospitalId));
+      allow list: if adminFor(resource.data.hospitalId);
+      allow create: if signedIn() && id == request.auth.uid
+        && request.resource.data.keys().hasOnly(['name','email','hospitalId','status','createdAt','updatedAt'])
+        && validName(request.resource.data.name) && request.resource.data.email == request.auth.token.email
+        && request.resource.data.status == 'pending' && request.resource.data.createdAt == request.time && request.resource.data.updatedAt == request.time
+        && getAfter(/databases/$(database)/documents/users/$(id)).data.role == 'doctor'
+        && getAfter(/databases/$(database)/documents/users/$(id)).data.active == false
+        && getAfter(/databases/$(database)/documents/users/$(id)).data.hospitalId == request.resource.data.hospitalId;
+      allow update: if adminFor(resource.data.hospitalId) && resource.data.status == 'pending'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','updatedAt'])
+        && request.resource.data.status == 'approved' && request.resource.data.updatedAt == request.time
+        && getAfter(/databases/$(database)/documents/users/$(id)).data.active == true
+        && getAfter(/databases/$(database)/documents/doctors/$(id)).data.uid == id;
+    }
+    match /doctor_schedules/{id} {
+      allow read: if activePatient() || staffFor(resource.data);
+      allow create, update: if (adminFor(request.resource.data.hospitalId) || doctorFor(request.resource.data.hospitalId,id))
+        && get(/databases/$(database)/documents/doctors/$(id)).data.hospitalId == request.resource.data.hospitalId
+        && request.resource.data.doctorId == id && request.resource.data.updatedAt == request.time;
+    }
+    match /time_slots/{id} {
+      allow read: if activeAccount();
+      allow create: if staffFor(request.resource.data) && validSlot(request.resource.data);
+      allow delete: if staffFor(resource.data) && resource.data.bookedBy == null;
+      allow update: if staffFor(resource.data)
+        && request.resource.data.hospitalId == resource.data.hospitalId
+        && request.resource.data.doctorId == resource.data.doctorId
+        && ((resource.data.bookedBy == null && validSlot(request.resource.data))
+          || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['bookedBy','updatedAt'])
+            && request.resource.data.updatedAt == request.time
+            && ((resource.data.bookedBy == null && validId(request.resource.data.bookedBy)
+              && visitAfter(request.resource.data.bookedBy).hospitalId == resource.data.hospitalId
+              && visitAfter(request.resource.data.bookedBy).slotId == id && visitAfter(request.resource.data.bookedBy).status == 'confirmed')
+              || (validId(resource.data.bookedBy) && request.resource.data.bookedBy == null
+                && visit(resource.data.bookedBy).hospitalId == resource.data.hospitalId
+                && (visitAfter(resource.data.bookedBy).status == 'cancelled' || visitAfter(resource.data.bookedBy).slotId != id)))));
+      allow update: if activePatient()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['bookedBy','updatedAt'])
+        && request.resource.data.updatedAt == request.time
+        && (
+          (resource.data.bookedBy == null && resource.data.blocked == false && resource.data.startsAt > request.time
+            && validId(request.resource.data.bookedBy)
+            && visitAfter(request.resource.data.bookedBy).patientId == request.auth.uid
+            && visitAfter(request.resource.data.bookedBy).status == 'confirmed'
+            && visitAfter(request.resource.data.bookedBy).slotId == id)
+          ||
+          (validId(resource.data.bookedBy) && request.resource.data.bookedBy == null
+            && visit(resource.data.bookedBy).patientId == request.auth.uid
+            && visit(resource.data.bookedBy).status == 'confirmed'
+            && (visitAfter(resource.data.bookedBy).status == 'cancelled'
+              || visitAfter(resource.data.bookedBy).slotId != id))
+        );
+    }
+    match /appointments/{id} {
+      allow read: if staffFor(resource.data);
+      allow get: if activePatient() && (resource == null || resource.data.patientId == request.auth.uid);
+      allow list: if activePatient() && resource.data.patientId == request.auth.uid;
+      allow create: if activePatient() && validId(id) && validNewVisit(request.resource.data, id);
+      allow create: if validId(id) && validWalkIn(request.resource.data,id);
+      allow update: if activePatient() && resource.data.patientId == request.auth.uid
+        && resource.data.status == 'confirmed' && resource.data.startsAt > request.time
+        && request.resource.data.updatedAt == request.time
+        && (validCancellation(request.resource.data, resource.data, id)
+          || validReschedule(request.resource.data, resource.data, id));
+      allow update: if staffFor(resource.data)
+        && ((resource.data.status == 'confirmed' && resource.data.endsAt <= request.time
+            && request.resource.data.status == 'no_show' && request.resource.data.updatedAt == request.time
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','updatedAt']))
+          || (doctorFor(resource.data.hospitalId,resource.data.doctorId) && resource.data.status == 'completed'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['followUpDays','followUpAt','updatedAt'])
+            && request.resource.data.followUpDays is int && request.resource.data.followUpDays >= 1 && request.resource.data.followUpDays <= 365
+            && request.resource.data.followUpAt is timestamp
+            && request.resource.data.followUpAt >= request.time + duration.value(request.resource.data.followUpDays,'d') - duration.value(5,'m')
+            && request.resource.data.followUpAt <= request.time + duration.value(request.resource.data.followUpDays,'d') + duration.value(5,'m')
+            && request.resource.data.updatedAt == request.time)
+          || validClinicalUpdate(request.resource.data,resource.data,id)
+          || (adminFor(resource.data.hospitalId) && resource.data.status == 'confirmed' && resource.data.startsAt > request.time
+            && request.resource.data.updatedAt == request.time
+            && (validCancellation(request.resource.data,resource.data,id) || validReschedule(request.resource.data,resource.data,id))));
+    }
+    match /notifications/{id} {
+      allow read: if activeAccount() && resource.data.ownerId == request.auth.uid;
+      allow create: if staffFor(visitAfter(request.resource.data.appointmentId))
+        && request.resource.data.keys().hasOnly(['ownerId','appointmentId','type','message','read','createdAt'])
+        && request.resource.data.ownerId == visitAfter(request.resource.data.appointmentId).patientId
+        && cleanText(request.resource.data.message,5,300)
+        && request.resource.data.type in ['confirmation','cancellation','reschedule','check_in','queue_turn','completed','hospital_reminder','follow_up','no_show']
+        && (request.resource.data.type != 'follow_up'
+          || (doctorFor(visitAfter(request.resource.data.appointmentId).hospitalId,visitAfter(request.resource.data.appointmentId).doctorId)
+            && visitAfter(request.resource.data.appointmentId).status == 'completed'
+            && visitAfter(request.resource.data.appointmentId).followUpDays >= 1
+            && visitAfter(request.resource.data.appointmentId).updatedAt == request.time))
+        && (request.resource.data.type != 'no_show'
+          || (visitAfter(request.resource.data.appointmentId).status == 'no_show'
+            && visitAfter(request.resource.data.appointmentId).updatedAt == request.time))
+        && request.resource.data.createdAt == request.time && request.resource.data.read == false;
+      allow create: if activePatient()
+        && request.resource.data.keys().hasOnly(['ownerId','appointmentId','type','message','read','createdAt'])
+        && request.resource.data.ownerId == request.auth.uid
+        && validId(request.resource.data.appointmentId)
+        && visitAfter(request.resource.data.appointmentId).patientId == request.auth.uid
+        && visitAfter(request.resource.data.appointmentId).updatedAt == request.time
+        && request.resource.data.read == false && request.resource.data.createdAt == request.time
+        && (
+          (request.resource.data.type == 'confirmation'
+            && visitAfter(request.resource.data.appointmentId).createdAt == request.time
+            && request.resource.data.message == 'Your appointment is confirmed. Open MediFlow for details.')
+          || (request.resource.data.type == 'cancellation'
+            && visitAfter(request.resource.data.appointmentId).status == 'cancelled'
+            && request.resource.data.message == 'Your appointment has been cancelled.')
+          || (request.resource.data.type == 'reschedule'
+            && visitAfter(request.resource.data.appointmentId).rescheduledAt == request.time
+            && request.resource.data.message == 'Your appointment has been rescheduled. Open MediFlow for the new time.')
+        );
+      allow update: if activeAccount() && resource.data.ownerId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+        && request.resource.data.read is bool;
+    }
+    match /queues/{id} {
+      allow get: if resource == null && activeAccount();
+      allow read: if activePatient() || staffFor(resource.data);
+      allow create, update: if staffFor(request.resource.data)
+        && request.resource.data.keys().hasOnly(['hospitalId','doctorId','date','lastToken','currentToken','currentAppointmentId','consultationMinutes','waitingIds','updatedAt'])
+        && id == request.resource.data.doctorId + '_' + request.resource.data.date
+        && (resource == null || (resource.data.hospitalId == request.resource.data.hospitalId
+          && resource.data.doctorId == request.resource.data.doctorId && resource.data.date == request.resource.data.date))
+        && request.resource.data.date is string && request.resource.data.lastToken is int && request.resource.data.lastToken > 0
+        && request.resource.data.currentToken is int && request.resource.data.currentToken >= 0 && request.resource.data.currentToken <= request.resource.data.lastToken
+        && request.resource.data.waitingIds is list && request.resource.data.waitingIds.size() <= 150
+        && request.resource.data.consultationMinutes in [15,20,30,45,60] && request.resource.data.updatedAt == request.time
+        && get(/databases/$(database)/documents/doctors/$(request.resource.data.doctorId)).data.hospitalId == request.resource.data.hospitalId
+        && (request.resource.data.currentAppointmentId == null
+          || (visitAfter(request.resource.data.currentAppointmentId).hospitalId == request.resource.data.hospitalId
+            && visitAfter(request.resource.data.currentAppointmentId).doctorId == request.resource.data.doctorId
+            && visitAfter(request.resource.data.currentAppointmentId).sessionId == id));
+    }
+    match /queue_entries/{id} {
+      allow get: if activePatient() && (resource == null || resource.data.patientId == request.auth.uid);
+      allow read: if staffFor(resource.data);
+      allow create, update: if staffFor(request.resource.data)
+        && request.resource.data.keys().hasOnly(['appointmentId','hospitalId','doctorId','patientId','sessionId','token','status','createdAt','updatedAt'])
+        && request.resource.data.appointmentId == id && request.resource.data.patientId == visitAfter(id).patientId
+        && request.resource.data.hospitalId == visitAfter(id).hospitalId && request.resource.data.doctorId == visitAfter(id).doctorId
+        && request.resource.data.sessionId == visitAfter(id).sessionId && request.resource.data.token == visitAfter(id).queueToken
+        && request.resource.data.token is int && request.resource.data.token > 0
+        && request.resource.data.status == queueStatus(visitAfter(id).status) && request.resource.data.updatedAt == request.time
+        && ((resource == null && request.resource.data.createdAt == request.time) || (resource != null && request.resource.data.createdAt == resource.data.createdAt))
+        && ((request.resource.data.status == 'waiting' && getAfter(/databases/$(database)/documents/queues/$(request.resource.data.sessionId)).data.waitingIds.hasAny([id]))
+          || (request.resource.data.status in ['called','in_consultation'] && getAfter(/databases/$(database)/documents/queues/$(request.resource.data.sessionId)).data.currentAppointmentId == id)
+          || (request.resource.data.status in ['completed','no_show'] && getAfter(/databases/$(database)/documents/queues/$(request.resource.data.sessionId)).data.currentAppointmentId != id));
+    }
+    match /audit_logs/{id} {
+      allow read: if adminFor(resource.data.hospitalId);
+      allow create: if signedIn() && request.resource.data.actorId == request.auth.uid
+        && request.resource.data.keys().hasOnly(['actorId','hospitalId','action','targetId','createdAt'])
+        && cleanText(request.resource.data.action,3,60) && validId(request.resource.data.targetId) && request.resource.data.createdAt == request.time
+        && (adminFor(request.resource.data.hospitalId) || doctorFor(request.resource.data.hospitalId,visit(request.resource.data.targetId).doctorId));
+    }
+    match /{document=**} { allow read, write: if false; }
+  }
+}

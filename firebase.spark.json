@@ -1,0 +1,4 @@
+{
+  "auth": {"providers": {"emailPassword": true}},
+  "firestore": {"rules": "firestore.spark.rules", "indexes": "firestore.indexes.json"}
+}

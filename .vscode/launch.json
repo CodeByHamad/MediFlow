@@ -1,0 +1,28 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "MediFlow - Firebase (all roles)",
+      "type": "dart",
+      "request": "launch",
+      "program": "lib/main.dart",
+      "env": {"PUB_CACHE": "${workspaceFolder}/.pub-cache"},
+      "args": ["--dart-define-from-file=firebase.local.json"]
+    },
+    {
+      "name": "MediFlow - Local emulator",
+      "type": "dart",
+      "request": "launch",
+      "program": "lib/main.dart",
+      "env": {"PUB_CACHE": "${workspaceFolder}/.pub-cache"},
+      "args": ["--dart-define=APP_ENV=emulator"]
+    },
+    {
+      "name": "MediFlow - GUI preview",
+      "type": "dart",
+      "request": "launch",
+      "program": "lib/main.dart",
+      "env": {"PUB_CACHE": "${workspaceFolder}/.pub-cache"}
+    }
+  ]
+}

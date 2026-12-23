@@ -1,0 +1,52 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function active() {
+      return signedIn() && request.auth.token.email_verified == true
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.active == true;
+    }
+    function role() { return request.auth.token.get('role', 'patient'); }
+    function hospitalStaff(data) {
+      return active() && role() in ['doctor','admin'] && data.hospitalId == request.auth.token.hospitalId;
+    }
+    function admin(data) { return hospitalStaff(data) && role() == 'admin'; }
+    function doctor(data) { return hospitalStaff(data) && role() == 'doctor' && data.doctorId == request.auth.token.doctorId; }
+    function owner(data) { return active() && data.patientId == request.auth.uid; }
+    match /hospitals/{id} { allow read: if resource.data.isPublished == true || admin(resource.data); }
+    match /doctors/{id} { allow read: if resource.data.isPublished == true || hospitalStaff(resource.data); }
+    match /departments/{id} { allow read: if resource.data.isPublished == true || hospitalStaff(resource.data); }
+    match /users/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow update: if active() && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','phone','darkMode','notifications','photoUrl','dateOfBirth','gender','emergencyContact','updatedAt'])
+        && request.resource.data.name is string && request.resource.data.name.size() >= 2 && request.resource.data.name.size() <= 60
+        && request.resource.data.get('phone','') is string && request.resource.data.get('phone','').size() <= 24
+        && request.resource.data.get('darkMode',false) is bool && request.resource.data.get('notifications',true) is bool
+        && request.resource.data.get('photoUrl','') is string && request.resource.data.get('photoUrl','').size() <= 2000
+        && request.resource.data.get('dateOfBirth','') is string && request.resource.data.get('dateOfBirth','').size() <= 10
+        && request.resource.data.get('gender','') in ['','Prefer not to say','Female','Male','Other']
+        && request.resource.data.get('emergencyContact','') is string && request.resource.data.get('emergencyContact','').size() <= 100;
+      match /devices/{id} {
+        allow read, delete: if active() && request.auth.uid == uid;
+        allow create, update: if active() && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['token','updatedAt'])
+          && request.resource.data.token is string && request.resource.data.token.size() < 4096;
+      }
+    }
+    match /time_slots/{id} { allow read: if active(); }
+    match /doctor_schedules/{id} { allow read: if doctor(resource.data) || admin(resource.data); }
+    match /appointments/{id} { allow read: if owner(resource.data) || doctor(resource.data) || admin(resource.data); }
+    // Queue summaries contain no names or clinical notes.
+    match /queues/{id} { allow read: if active(); }
+    match /queue_entries/{id} { allow read: if owner(resource.data) || doctor(resource.data) || admin(resource.data); }
+    match /notifications/{id} {
+      allow read: if active() && resource.data.ownerId == request.auth.uid;
+      allow update: if active() && resource.data.ownerId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']) && request.resource.data.read is bool;
+    }
+    match /audit_logs/{id} { allow read: if admin(resource.data); }
+    match /{document=**} { allow read, write: if false; }
+  }
+}
